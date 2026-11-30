@@ -1,6 +1,8 @@
 """
-Dialectical Search v6: the value tree.
-Author: Claude, for Travis. Date: 11/10/26. Spec: SPEC_v6.md (Travis's 10/28 overhaul).
+Dialectical Search v7: the value tree, with an appraisal of what each suggestion brings on in the person.
+Author: Claude, for Travis. Date: 11/24/26. v7 is v6 (11/10/26, untouched in ../v6-dialectical-search) with
+the appraisal added and v6's temporary pilot mode removed.
+Spec: SPEC_v6.md (Travis's 10/28 overhaul; its change list at the end covers v7).
 
 v6 replaces v5's flat polygon of 8-12 values with a tree, and replaces most of v5's backend with
 one small loop. Everything the app does is here; app.py only draws it.
@@ -15,21 +17,24 @@ THE TREE
     Each action has two 1-10 difficulty ratings:
       "overall"    general experience in the activity it needs
       "principle"  how much of the rest of its principle(s) it needs
-    and one 1-10 "impact" rating: how much doing it changes how the activity goes (for the person's
-    goals and for the people they do it with). Within reach, higher impact is suggested first.
 
 THE USER PROFILE (stored in two places, as the spec says)
     in the tree:      each action's state: open / partial (downweighted) / done (crossed off)
     outside the tree: overall level (1-10), per-principle levels, knowledge lines, misc details
 
 ONE ROUND (the spec's steps 4-8)
-    1. score every principle: gap = 1 - (done + 0.5*partial) / number of actions under it
-       blend with the "what do people like this usually miss?" query, weighted by
-       MISS_WEIGHT / (1 + rounds already closed): heavy at the start, lighter as context builds
-    2. shortlist open actions that are within reach (overall <= level + AWARENESS + STRETCH and
-       principle <= that principle's level + AWARENESS + STRETCH), from every principle, ranked by the
-       principle's score plus the action's impact
-    3. the model picks 2-3 from the shortlist using the misc details, and writes each card
+    1. ask what would be worth THIS person's trying next, going only by what they have told us
+       (PROMPT_FOR_THEM). The answers are added to the tree as open actions, under the principles they
+       belong to, so the round can choose from things the tree did not hold.
+       Then score every principle: gap = 1 - (done + 0.5*partial) / number of actions under it,
+       blended with where those answers fell, weighted by FOR_THEM_WEIGHT / (1 + rounds already
+       closed): heavy at the start, lighter as the profile fills in
+    2. rank open actions that are within reach (overall <= level + AWARENESS + STRETCH and
+       principle <= that principle's level + AWARENESS + STRETCH), from every principle, by the
+       principle's score, less how far the action is from one step above the person
+    2b. appraise the top of that ranking for this person (see below): rate what each would bring on in
+       them, leave out any that would do harm, and re-rank the rest
+    3. the model picks 2-3 from the resulting shortlist using the misc details, and writes each card
     4. after doing the activity: free feedback per card, then guided questions per card,
        then general feedback
     5. close: the model classifies each card (engaged / misinterpreted / afraid / no_chance / other),
@@ -38,13 +43,20 @@ ONE ROUND (the spec's steps 4-8)
        backtracks: it names what's in the way as a principle, adds easier actions toward it, and puts
        the original action behind them.
 
-TEMPORARY: PILOT MODE (added 11/12/26 for a one-off test session on 11/13/26; not part of the design)
-    About 15 people try the app for ten minutes each, pretending to be new to an activity. They don't
-    go and do anything, so instead of the feedback steps above (free, guided, general, then close_round)
-    the page asks them to judge each suggestion (the PILOT_* questions) and review_round() moves on as
-    if they had done every card. Their answers are for Travis, to improve the app; the model never
-    sees them. MODE = "study" (or DTR_MODE=study) puts the real flow back; nothing in it was changed.
-    Everything pilot-only is marked PILOT, here and in app.py, and can be deleted once the test is over.
+WHAT A SUGGESTION BRINGS ON IN THE PERSON (Travis's taxonomy, 11/24/26; the settings are GOOD, BAD, MISREAD)
+    A good suggestion makes the person enjoy the activity more, feel more competent in it, feels
+    meaningful and not forced, strengthens their relation to the activity (or to other people through it,
+    or to its individual parts as things to respect rather than discard), and makes them more inclined
+    to try new things in it. A bad one misreads what they know or how skilled they are; worse, it goes
+    against what they said they want, and so brings on pressure, fear, a feeling of being forced, the
+    sense that they do the activity for outside reasons, or feeling incompetent.
+    Each round, the best-ranked candidates are rated 0-10 on every one of these FOR THIS PERSON, in one
+    model call (appraise, PROMPT_APPRAISE). Then, in code:
+      - a candidate with any BAD or MISREAD rating at or above its limit is left out of the round;
+      - the rest are re-ranked by  the score from step 2  +  GOOD_WEIGHT x (weighted mean of the good
+        ratings)  -  BAD_WEIGHT x (the worst bad rating)  -  MISREAD_WEIGHT x (the worst misread rating).
+    The ratings are kept on the round (rnd["appraised"], card["appraisal"]) for the researcher, and a
+    card's milder bad ratings are passed to the call that writes it, so the wording steers clear of them.
 
 SPEED (none of this changes a prompt or what the model is asked)
     The tree is the slowest call (roughly 25-70 s of a 90 s first round) and needs only the activity's
@@ -52,8 +64,8 @@ SPEED (none of this changes a prompt or what the model is asked)
     background thread while the person answers them (PREFETCH_TREE). The database connection is kept
     open between calls.
     Three more, which did change what the model is given (Travis's choice, 11/12/26):
-      - the "usually miss" query (and then placing its answers on the tree) runs in the background
-        alongside the profile update, so it reads the profile as it was before the update;
+      - the "for this person" query runs in the background alongside the profile update, so it reads
+        the profile as it was before the update;
       - each card is written in its own call, all at the same time. So that the cards don't collide,
         the choose call gives each action its own moment, a retried action keeps the scene it had, and
         every card call is given all the moments.
@@ -91,16 +103,15 @@ MAX_QUESTIONS = 3            # follow-up questions after the first answer, at mo
 QUESTION_WORDS = 20          # longer questions are dropped
 VALUES_RANGE = (3, 5)        # dialectical values under the root
 PRINCIPLES_RANGE = (2, 4)    # principles under each value
-ACTIONS_RANGE = (2, 4)       # actions under each principle (selective: the high-impact, less obvious ones)
+ACTIONS_RANGE = (2, 4)       # actions under each principle (selective: the less obvious ones)
 CARDS = 3                    # actions per round (2-3; retries count toward this)
 MIN_CARDS = 2
 STRETCH = 2                  # how far above the person's level an action may be
-IMPACT_WEIGHT = 0.5          # shortlist score: impact 10 adds this (impact 0 takes it away) on top of the principle's need
 STRETCH_WEIGHT = 0.05        # shortlist score: taken off per point of stretch cost
 PARTIAL_PENALTY = 0.25       # shortlist score: taken off a partial (half-known) action
 AWARENESS = 1                # assume the person knows this much more than their stated level (suggest past the basics)
-MISS_WEIGHT = 0.6            # weight of the "what do people like this miss" query before any round is closed
-MISSES_ASKED = 6
+FOR_THEM_WEIGHT = 0.6        # weight of the "what would this person want to try next" query before any round is closed
+FOR_THEM_ASKED = 6           # how many actions that query is asked for each round
 PARTIAL_CREDIT = 0.5         # a partial (downweighted) action counts this much toward a principle's coverage
 SHORTLIST = 8
 MAX_ATTEMPTS = 3             # failed tries of one action before backtracking
@@ -109,27 +120,56 @@ STATES = ("open", "partial", "done")
 OUTCOMES = ("engaged", "misinterpreted", "afraid", "no_chance", "other")
 FAILURES = ("misinterpreted", "afraid", "other")     # count toward MAX_ATTEMPTS; no_chance doesn't
 
-# ---- TEMPORARY: PILOT MODE (a one-off test session on 11/13/26; see the note at the top of this file) ----
-# "pilot": testers judge the suggestions instead of trying them. "study": the real flow (the spec's).
-# A journal remembers the mode it was started in (j["mode"]), so switching back never breaks an open one.
-MODE = os.getenv("DTR_MODE", "pilot")
-PILOT_INTRO = ("This is a test run of an early version. It takes about 10 minutes. Pick an activity that interests "
-               "you and answer as if you were fairly new to it. You won't be asked to go and do anything: you'll "
-               "get a few suggestions and be asked what you think of them. What you write is used to improve the app.")
-PILOT_RATING = "How much would this suggestion help someone new appreciate {activity} at a deeper level?"
-PILOT_SCALE = "1 = not at all, 5 = a great deal"
-PILOT_HELPS = ("How does this suggestion help, or fail to help, someone appreciate {activity} more or see it in "
-               "a new way?")
-PILOT_INSTEAD = "What would you have liked to see suggested instead?"
-PILOT_DEEPER = ("What is something that would be very helpful for getting you to appreciate {activity} at a deeper "
-                "level, or a suggestion that would help you see it in a new way?")
-PILOT_OTHER = "Anything else? For example, something confusing, too long, too obvious, or missing."
-# said before they ask for the next round, and again above it: nobody did the activity, so the app pretends
-PILOT_NEXT = ("The next suggestions will be chosen as if you had gone and done all of the ones above, so they "
-              "move on from these.")
-PILOT_MOVED_ON = ("These suggestions assume you went and did everything suggested in the last round. The app is "
-                  "moving on as if you had, so that you can see what it would suggest next.")
-# ---- end of the pilot settings ----
+# ---- WHAT A SUGGESTION BRINGS ON IN THE PERSON (Travis's taxonomy, 11/24/26) ----------------------------
+# Every candidate action is rated 0-10 on each line below, for this particular person (appraise()).
+# name: (weight, what is rated). The wording goes into PROMPT_APPRAISE, so it must name no activity.
+GOOD = {
+    "enjoyment":   (1.0, "they enjoy {activity} more"),
+    "competence":  (1.0, "they feel more competent in {activity}"),
+    "meaning":     (1.0, "it feels meaningful to them and like their own choice, not something forced: it speaks to "
+                         "what they care about in {activity}"),
+    "relation":    (1.0, "they feel a stronger relation to {activity}, or to other people through it; or they come to "
+                         "care about the individual parts of {activity} as things they work with and respect, rather "
+                         "than things to get through or discard"),
+    "exploration": (1.0, "they become more inclined to try new things within {activity}"),
+}
+BAD = {
+    "pressure":     (1.0, "high tension or pressure while they do {activity}: something to keep up, get right or not "
+                          "slip on"),
+    "fear":         (1.0, "fear strong enough to make them pull back from {activity}: of getting hurt, of being "
+                          "exposed or judged, of standing out, of failing in front of others. The nerves of trying "
+                          "something new that they can come through are not this"),
+    "forced":       (1.0, "a feeling that {activity} is being forced on them: a rule to obey or a duty, in place of "
+                          "something they find their own way into"),
+    "external":     (1.0, "the idea that they do {activity} for outside reasons (how they look to others, a number or "
+                          "target to hit, being held to account, what they ought to do) rather than for what is in "
+                          "{activity} itself. This counts even when outside reasons are what they say they want: an "
+                          "action that feeds them rates high here"),
+    "incompetence": (1.0, "feeling incompetent: shown up as lacking, behind others, or bad at {activity}"),
+}
+MISREAD = {   # the causes Travis names: getting the person wrong
+    "known":   (1.0, "it tells them something they already do, or would find obvious given what they know and how "
+                     "long they have done {activity} or anything close to it. The standard, widely taught parts of "
+                     "{activity} are known to someone with years in it, whether or not they mentioned them"),
+    "beyond":  (1.0, "it needs skill or knowledge they don't have yet, so they could not do it as described"),
+    "against": (2.0, "it goes directly against something they said they want from {activity}, don't want, worry "
+                     "about or are avoiding, or ignores the one thing they asked for help with. Doing the very thing "
+                     "they avoid in an easier, quieter or more private form still goes against it; a step that builds "
+                     "toward it without yet doing it does not. Something they find hard and want to get better at is "
+                     "not something they avoid"),
+}
+# The limits and weights below were checked against the 11/13 pilot on 11/25/26, on the real model (evals/,
+# CLAUDE.md). One limit moved: "known" 8 -> 6. Nothing else changed the measures by more than they differ
+# from run to run, and a floor on the good ratings left out well-rated cards faster than badly rated ones.
+BAD_LIMIT = 6                # a candidate with any BAD rating at or above this is never suggested
+MISREAD_LIMITS = {"known": 6, "beyond": 8, "against": 6}    # nor one with a MISREAD rating at or above these
+GOOD_WEIGHT = 1.0            # added to the shortlist score: this x the weighted mean of the good ratings (as 0-1)
+BAD_WEIGHT = 1.5             # taken off: this x the worst bad rating (weighted, as 0-1); bad counts for more than good
+MISREAD_WEIGHT = 1.0         # taken off: this x the worst misread rating (weighted, as 0-1; "against" counts double)
+CANDIDATES = 12              # how many of the best-ranked actions are appraised in one call
+APPRAISE_BATCHES = 2         # if too few of them are safe, the next CANDIDATES are appraised too, up to this many calls
+CARE_FROM = 3                # a bad rating from here up to the limit is passed to the card's writer as something to avoid
+
 
 API_TRIES = 5                # a model call that fails because the service is busy is tried this many times
 
@@ -151,13 +191,15 @@ Read what they wrote. Use only what they said; don't fill gaps with guesses.
 - "not_enough": what they say they aren't doing enough of, one short line each.
 - "level": a modest guess at their overall experience in the activity, 1-10 (1 = just started; 10 = many years, very skilled).
 - "level_why": one sentence on what the guess is based on.
-- "misc": details about them that are neither knowledge nor experience but could change what suits them: their body, how often and where and with whom they do it, equipment, worries, preferences. One short line each; [] if none.
+- "misc": details about them that are neither knowledge nor experience but could change what suits them: their body, how often and where and with whom they do it, equipment, worries, preferences, what they say they want from the activity or want help with, and what they avoid. One short line each; [] if none.
 - "questions": {questions_rule}"""
 
-QUESTIONS_RULE = ("if you can't tell how long and how often they've done the activity, or something else you'd "
-                  "need in order to suggest what they should try next, up to {max_q} short questions (under "
-                  "{words} words each), specific to this activity where that helps. Never about technique. "
-                  "Otherwise [].")
+QUESTIONS_RULE = ("up to {max_q} short questions (under {words} words each), specific to this activity where that "
+                  "helps. If they haven't said what they want from the activity (what draws them to it, what they "
+                  "would like to get out of it, or what they would like help with), one question asks that, in "
+                  "plain words. Ask others only if you can't tell how long and how often they've done the "
+                  "activity, or something else you'd need in order to suggest what they should try next. Never "
+                  "about technique. [] if nothing is missing.")
 QUESTIONS_DONE = "[] (they've already answered your questions)."
 
 PROMPT_INTAKE_FORMAT = """
@@ -183,19 +225,17 @@ Be selective, not exhaustive: this is not a list of every way of acting in {acti
 For every action give two difficulty ratings from 1 to 10:
 - "overall": how much general experience in {activity} it needs (1 = anyone can do it on their first day; 10 = only very experienced people, or physically out of reach for most).
 - "principle": how much of the other actions under its principle(s) the person must already know (1 = none of them; 10 = it combines many of them).
-The two can differ: an action can be easy to physically do but need a lot of its principle, or the reverse.
-
-Also give every action an "impact" rating from 1 to 10: how much doing it changes how {activity} goes, for the person's own goals and for whoever they do it with (1 = a small refinement only they would notice; 10 = it changes what happens around them and opens up many other things). Of two actions in the same principle, the one that creates chances for others, changes what others have to respond to, or is a building block for many other actions has the higher impact than one that only improves the person's own small part. Spread the impact ratings across the whole range: across the map, roughly a third of the actions should be 1-4, a third 5-6 and a third 7-10. A high rating means the action really stands out from the others, not that it is useful (every action on the map is useful).""" + NAMING_RULE
+The two can differ: an action can be easy to physically do but need a lot of its principle, or the reverse.""" + NAMING_RULE
 
 PROMPT_TREE_FORMAT = """
 
 Return only JSON:
 {"values": [{"name": "...", "what": "one sentence", "principles": [{"name": "...", "what": "one sentence", "actions": ["a1", "a2", "a3"]}]}],
- "actions": [{"id": "a1", "name": "the action, as a short instruction, built around its common name if it has one", "called": "the name people in the activity use for it, or \\"\\"", "what": "one plain sentence on what it is", "why": "one sentence on why it helps, in a newcomer's terms", "overall": 2, "principle": 3, "impact": 6}]}"""
+ "actions": [{"id": "a1", "name": "the action, as a short instruction, built around its common name if it has one", "called": "the name people in the activity use for it, or \\"\\"", "what": "one plain sentence on what it is", "why": "one sentence on why it helps, in a newcomer's terms", "overall": 2, "principle": 3}]}"""
 
 PROMPT_UPDATE = """This is a map of {activity}, what we know about one person who is getting into it, and something new they've written.
 
-MAP (ids, current state, difficulty: overall / principle, and impact):
+MAP (ids, current state, difficulty: overall / principle):
 {tree}
 
 WHAT WE KNOW ABOUT THEM:
@@ -207,7 +247,7 @@ NEW, IN THEIR WORDS:
 Update what we know. Use only what the new text shows.
 - "done": ids of actions the new text shows they already do, or understand well enough that suggesting it would tell them nothing new. Something they successfully did this time counts. Also count actions so basic for their level that anyone who does {activity} as they describe would already know them. An action under several principles is one id.
 - "partial": ids of actions the text suggests they touch on without showing it clearly (for example they mention the general thing but not which form of it).
-- "new_actions": things they do or noticed that the map doesn't have, written as actions and placed under one or more existing principle ids, with "state": "done" when they now do it (or "open" when it's a thing they could try), both difficulty ratings, and an impact rating (1-10, as in the map).
+- "new_actions": things they already do or have noticed that the map doesn't have, written as actions and placed under one or more existing principle ids, with "state": "done" when they now do it or "partial" when they only touch on it, and both difficulty ratings. Only what they do or noticed belongs here: what they could try next is worked out separately.
 - "knowledge": new short lines for what they do, understand or noticed, in their words where possible.
 - "level": their overall experience in {activity} now, 1-10, or null if this doesn't change it. Move it by at most 1.
 - "principle_levels": only for principles where what they wrote shows they know more (or less) than their overall level: {"p3": 5}. {} if none.
@@ -216,36 +256,41 @@ Update what we know. Use only what the new text shows.
 PROMPT_UPDATE_FORMAT = """
 
 Return only JSON:
-{"done": ["a1"], "partial": ["a2"], "new_actions": [{"name": "...", "called": "", "what": "...", "why": "...", "principles": ["p1"], "state": "done", "overall": 2, "principle": 2, "impact": 5}],
+{"done": ["a1"], "partial": ["a2"], "new_actions": [{"name": "...", "called": "", "what": "...", "why": "...", "principles": ["p1"], "state": "done", "overall": 2, "principle": 2}],
  "knowledge": ["..."], "level": null, "principle_levels": {}, "misc": ["..."]}"""
 
-PROMPT_MISS = """Think of people doing {activity} at about this level of experience: {level} out of 10 ({level_word}).
-What people like this already do or understand: {knowledge}
-What do people like this usually miss, or think about least, in {activity}? Not the standard advice they have already heard many times, but the less obvious parts that experienced people notice and people at this level rarely think of. Give {n}, most important first, each one line: the part of {activity}, then in a few words why people at this level miss it."""
+PROMPT_FOR_THEM = """Someone is getting into {activity}. What we know about them:
+{profile}
 
-PROMPT_MISS_FORMAT = """
+The map of {activity} that their next suggestions are chosen from (ids, state, difficulty: overall / principle). It was made without knowing this person:
+{tree}
+{given}
+Think about this one person, not about people at their level in general. Going only by what they have told us, what would be most worth their trying the next time they do {activity}? Give {n} concrete actions, the most worth it first. Each one must:
+- answer something they said: what they want from {activity}, what they asked for help with, what they feel they aren't doing enough, or what is holding them back;
+- be possible in the way they actually do {activity}: with the equipment, place, time and company they have, and on their own if that is how they do it;
+- be new to them: not something a person with their experience, in {activity} or in anything close to it, already does or would find obvious;
+- be within reach now: a small stretch from what they can do, not something that needs skill or knowledge they haven't got;
+- keep clear of what they avoid or worry about. An easier, quieter or more private form of the thing they avoid is still the thing they avoid. Where it stands between them and what they want, give a step that builds toward it without yet doing it;
+- be something to try and find out about, in their own way: not a number to hit, a rule to keep, or a way to look better to other people. Where what they say they want is itself an outside reason (a target, being held to account, how they look to others), don't feed it: give something that lets them find what is in {activity} itself.
+Where what they told us gives nothing to go on for one of these, go by the rest. Don't invent details about them.
 
-Return only JSON: {"misses": ["...", "..."]}"""
+Where one of them is already on the map, give only its id and "answers", and don't write the same action again under another name. Expect most of them not to be on the map. For each new action give "under": the id of the principle it belongs to most; two difficulty ratings from 1 to 10, "overall" (how much general experience in {activity} it needs) and "principle" (how much of the rest of that principle it needs); and "answers": one sentence, for the researcher's log, on what in what they told us it answers.""" + NAMING_RULE
 
-PROMPT_LOCATE = """These are the principles of {activity}:
-{principles}
+PROMPT_FOR_THEM_FORMAT = """
 
-These are things people at a certain level usually miss in {activity}:
-{misses}
-
-For each numbered item, give the id of the principle it belongs to most, or null if none fits."""
-
-PROMPT_LOCATE_FORMAT = """
-
-Return only JSON: {"located": [{"item": 1, "principle": "p3"}]}"""
+Return only JSON:
+{"for_them": [{"name": "the action, as a short instruction, built around its common name if it has one", "called": "the name people in the activity use for it, or \\"\\"", "what": "one plain sentence on what it is", "why": "one sentence on why it helps, in their terms", "under": "p3", "overall": 2, "principle": 2, "answers": "..."},
+              {"id": "a7", "answers": "..."}]}"""
 
 PROMPT_CHOOSE = """Someone is getting into {activity}. What we know about them:
 {profile}
 
-These actions come from the parts of {activity} they engage with least, and are within reach of their experience:
+These actions come from the parts of {activity} they engage with least and from what they have told us, and are within reach of their experience:
 {shortlist}
 
-Choose {n} for them to try the next time they do {activity}. Prefer high-impact actions: ones that change how {activity} goes for them and the people they do it with, so they see that what they are doing does a lot of good for their goals and for {activity} itself. Among actions of similar impact, prefer the less obvious ones, ones they are unlikely to have thought of or been told already; assume they know a bit more about {activity} than what we know about them shows. Prefer actions that are a small stretch rather than none, that suit their particular details (body, setting, who they do it with), and that they can do in the way they actually do {activity}. Two from the same principle are fine when they work together.
+Each has also been judged for this person: what being given it is likely to bring on in them (enjoying {activity} more, feeling more competent, finding it meaningful, a stronger relation to {activity} and the people in it, wanting to try more), with anything likely to bring on pressure, fear, a sense of being forced or of doing it for outside reasons, or feeling incompetent already left out. They are listed best first on that judgement together with how much their part of {activity} needs attention; keep to that order unless what we know about them gives a clear reason not to.
+
+Choose {n} for them to try the next time they do {activity}. Prefer the less obvious ones, ones they are unlikely to have thought of or been told already; assume they know a bit more about {activity} than what we know about them shows. Prefer actions that are a small stretch rather than none, that suit their particular details (body, setting, who they do it with), and that they can do in the way they actually do {activity}. Two from the same principle are fine when they work together.
 
 For each one you choose, also give a "moment": one line naming a specific moment, in the way they actually do {activity}, where that action is the thing to do: where they are, who or what is around them, what just happened. Each one's card will be set in its moment, so the moments must be clearly different from each other{taken}."""
 
@@ -272,12 +317,37 @@ Write up {this}{others} so they could do it the next time they do {activity} wit
 - "enough": "You don't need to ... for this to count." It's about trying it, not succeeding.
 - "experiment": 2 other moments to try it in, each starting "Try it when ...".
 - "watch": one line on when not to do it, or what commonly goes wrong; or "".
-Don't tell them what they'll feel, enjoy or value, and don't promise they'll improve. No counts, no reps, nothing to finish."""
+Don't tell them what they'll feel, enjoy or value, and don't promise they'll improve. No counts, no reps, nothing to finish.
+Write it as something to try and find out about, in their own way, not a rule to obey or a standard to meet. Nothing on the card should put pressure on them, make the action sound risky, make them sound behind or lacking, compare them with other people, or give outside reasons for doing {activity} (how it looks to others, a target to hit, what they ought to do). Where something they said they want or worry about bears on the action, say plainly how it fits with that.{care}"""
 
 PROMPT_EXPAND_FORMAT = """
 
 Return only JSON:
 {"cards": [{"id": "the id of the one you are writing up", "title": "...", "called": "", "scene": ["Imagine you're ...", "..."], "normally": "Normally, you might ...", "steps": ["..."], "key": "...", "why": ["..."], "fits": "...", "enough": "You don't need to ...", "experiment": ["Try it when ..."], "watch": ""}]}"""
+
+PROMPT_APPRAISE = """Someone is getting into {activity}. What we know about them:
+{profile}
+
+These are things they could be given to try the next time they do {activity}:
+{candidates}
+
+For each one, judge what being given it, and then trying it, would most likely bring on in this particular person. Go by everything above: what they already know and do, how experienced they are, and above all what they have said they want, don't want, worry about or avoid. Rate every line below from 0 to 10 (0 = not at all; 5 = fairly likely, or to a moderate degree; 10 = almost certainly and strongly). Use the whole range, and rate this person, not people in general: the same action can open things up for one person and frighten or bore another.
+
+GOOD: how much it would lead to each of these.
+{good}
+
+BAD: how much it would lead to each of these.
+{bad}
+
+MISREAD: how much it gets this person wrong.
+{misread}
+
+Don't be generous with GOOD or lenient with BAD and MISREAD. An action that is merely correct and useful, and that changes nothing in how they see {activity}, rates low on the good lines. Being a little scary is not a mark against an action: trying something that takes some nerve, and coming through it, is one of the best ways people come to try new things, so count that toward the good lines and not as fear. What rates high on the bad lines is a fright big enough to put them off {activity}, or being put straight into the very position they have said makes them uneasy, however useful it is and however gently it is put."""
+
+PROMPT_APPRAISE_FORMAT = """
+
+Return only JSON, one entry per [id], with every line rated:
+{"appraised": [{"id": "a7", "good": {{good_keys}}, "bad": {{bad_keys}}, "misread": {{misread_keys}}, "note": "one sentence for the researcher's log: the main thing behind these ratings"}]}"""
 
 PROMPT_GUIDED = """Someone getting into {activity} tried these and wrote what stood out to them:
 {items}
@@ -324,7 +394,7 @@ PROMPT_BACKTRACK_FORMAT = """
 
 Return only JSON:
 {"principle": {"id": "p4 or null", "name": "...", "what": "...", "value": "v2"}, "why": "one sentence for the researcher",
- "actions": [{"name": "...", "called": "", "what": "...", "why": "...", "overall": 1, "principle": 2, "impact": 5}]}"""
+ "actions": [{"name": "...", "called": "", "what": "...", "why": "...", "overall": 1, "principle": 2}]}"""
 
 
 # =============================================================================
@@ -523,7 +593,7 @@ def level_word(n: int) -> str:
 # =============================================================================
 # THE TREE
 # j["tree"] = {"values": {vid: {...,"principles":[pid]}}, "principles": {pid: {...,"value": vid,"actions":[aid]}},
-#              "actions": {aid: {..., "state", "overall", "principle", "impact", "attempts", "blocked_by", "source"}}}
+#              "actions": {aid: {..., "state", "overall", "principle", "attempts", "blocked_by", "source"}}}
 # =============================================================================
 def empty_tree() -> dict:
     return {"values": {}, "principles": {}, "actions": {}}
@@ -546,7 +616,7 @@ def new_action(tree: dict, raw: dict, source: str, state: str = "open") -> str |
     tree["actions"][aid] = {
         "name": name, "called": str(raw.get("called") or "").strip(), "what": str(raw.get("what") or "").strip(),
         "why": str(raw.get("why") or "").strip(), "overall": as_level(raw.get("overall"), 3),
-        "principle": as_level(raw.get("principle"), 3), "impact": as_level(raw.get("impact"), 5), "state": state if state in STATES else "open",
+        "principle": as_level(raw.get("principle"), 3), "state": state if state in STATES else "open",
         "attempts": 0, "blocked_by": [], "source": source, "suggested": [],
     }
     return aid
@@ -616,7 +686,7 @@ def tree_text(tree: dict, with_state: bool = True) -> str:
                 state = f" [{a['state']}]" if with_state else ""
                 shared = [x for x in parents(tree, aid) if x != pid]
                 also = f" (also under {', '.join(shared)})" if shared else ""
-                lines.append(f"    {aid}{state} {a['name']} ({a['overall']}/{a['principle']}, impact {a.get('impact', 5)}){also}")
+                lines.append(f"    {aid}{state} {a['name']} ({a['overall']}/{a['principle']}){also}")
     return "\n".join(lines)
 
 
@@ -829,10 +899,9 @@ def intake(backend, answer: str, qa: list[dict] | None = None, j: dict | None = 
 def start(backend, answer: str) -> dict:
     """Step 1-2: a new journal from the first answer. If the model has questions, j["questions"] is set and
     the caller asks them, then calls answer_questions(); otherwise the tree is built right away."""
-    j = {"version": 6, "created": now(), "answer": answer, "qa": [], "profile": empty_profile(), "tree": None,
+    j = {"version": 7, "created": now(), "answer": answer, "qa": [], "profile": empty_profile(), "tree": None,
          "rounds": [], "calls": [], "boost": [], "backend": getattr(backend, "model", ""),
-         "key": secrets.token_urlsafe(16),   # the private link to this journal (?j=key); the slug is guessable
-         "mode": MODE}                       # PILOT (temporary): which flow this journal follows
+         "key": secrets.token_urlsafe(16)}   # the private link to this journal (?j=key); the slug is guessable
     data = intake(backend, answer, j=j)
     j["activity"] = str(data.get("activity") or "").strip() or "the activity"
     j["slug"] = unique_slug(j["activity"])
@@ -878,7 +947,7 @@ def fetch_tree(backend, activity: str) -> dict:
     return {"tree": tree, "problems": problems, "calls": log["calls"]}
 
 
-# Trees built ahead, misses, cards. Each worker only waits on the model, so many are cheap; 64 covers about
+# Trees built ahead, the "for this person" query, cards. Each worker only waits on the model, so many are cheap; 64 covers about
 # 15 people at the same step at once (5 calls each at the busiest), and anything beyond that waits its turn.
 _pool = ThreadPoolExecutor(max_workers=64, thread_name_prefix="dtr")
 _trees: dict[str, Future] = {}   # journal key -> its tree, being built ahead of time
@@ -895,7 +964,6 @@ def prefetch_tree(backend, j: dict) -> None:
 
 def build(backend, j: dict) -> None:
     """Step 3: the tree, then the profile located on it, then the first round."""
-    asked = start_miss(backend, j)      # needs only the profile, so it starts before the tree is in
     got, ahead = None, _trees.pop(j.get("key"), None)
     if ahead is not None:
         try:
@@ -910,7 +978,7 @@ def build(backend, j: dict) -> None:
         raise RuntimeError("the model didn't return a usable tree: " + "; ".join(problems))
     j["tree"], j["tree_problems"] = tree, problems
     first_words = j["answer"] + "".join(f"\nQ: {x['q']}\nA: {x['a']}" for x in j["qa"])
-    ahead = start_misses(backend, j, asked)   # placed on the tree while the update runs
+    ahead = start_for_them(backend, j)        # asked while the update runs (it reads the profile as it is now)
     j["intake_update"] = update(backend, j, first_words, "intake")
     plan_round(backend, j, ahead=ahead)
 
@@ -939,9 +1007,10 @@ def update(backend, j: dict, new_text: str, why: str) -> dict:
         if not isinstance(raw, dict):
             continue
         pids = [p for p in as_list(raw.get("principles")) if p in tree["principles"]]
-        if not pids:
+        state = str(raw.get("state") or "done")
+        if not pids or state not in ("done", "partial"):   # things they could try come from the for-them query
             continue
-        aid = new_action(tree, raw, f"from what they wrote ({why})", str(raw.get("state") or "done"))
+        aid = new_action(tree, raw, f"from what they wrote ({why})", state)
         if aid:
             for pid in pids:
                 attach(tree, aid, pid)
@@ -974,72 +1043,73 @@ def coverage(j: dict, pid: str) -> float:
     return got / len(acts)
 
 
-def miss_weight(j: dict) -> float:
+def for_them_weight(j: dict) -> float:
     """Heavy before any feedback; smaller with each closed round (the spec: less context, more weight)."""
     closed = sum(1 for r in j["rounds"] if r.get("closed"))
-    return MISS_WEIGHT / (1 + closed)
+    return FOR_THEM_WEIGHT / (1 + closed)
 
 
-def miss_prompt(j: dict) -> str:
-    pr = j["profile"]
-    return fill(PROMPT_MISS, activity=j["activity"], level=pr["level"], level_word=level_word(pr["level"]),
-                knowledge="; ".join(pr["knowledge"]) or "(nothing said yet)", n=MISSES_ASKED) + PROMPT_MISS_FORMAT
+def for_them_prompt(j: dict) -> str:
+    tree = j["tree"]
+    given = [a["name"].rstrip(".") for a in tree["actions"].values() if a["state"] == "done" or a.get("suggested")]
+    told = ("\nThey already do these, or have already been given them, so don't give them again: "
+            + "; ".join(given) + "\n") if given else ""
+    return fill(PROMPT_FOR_THEM, activity=j["activity"], profile=profile_text(j), tree=tree_text(tree),
+                given=told, n=FOR_THEM_ASKED) + PROMPT_FOR_THEM_FORMAT
 
 
-def ask_miss(backend, prompt: str) -> dict:
-    """The separate query: what do people like this usually miss? It is not shown the tree, so its answers
-    can't lean on the tree's wording. Touches no journal (it runs in a background thread)."""
+def ask_for_them(backend, prompt: str) -> dict:
+    """The query that is about this person and no one else: going by what they told us, what is worth
+    their trying next? Touches no journal (it runs in a background thread); take_for_them() puts the
+    answers on the tree."""
     log = {"calls": []}
-    data = ask_json(backend, log, prompt, "miss")
-    return {"misses": as_list(data.get("misses"))[:MISSES_ASKED], "calls": log["calls"]}
+    data = ask_json(backend, log, prompt, "for them")
+    items = [x for x in data.get("for_them") or [] if isinstance(x, dict)][:FOR_THEM_ASKED]
+    return {"items": items, "calls": log["calls"]}
 
 
-def locate_misses(backend, activity: str, principles: str, asked) -> dict:
-    """Place the answers on the tree. `asked` is ask_miss()'s result, or the Future that will hold it."""
-    got = asked.result() if isinstance(asked, Future) else asked
-    out = {"misses": got["misses"], "located": [], "calls": list(got["calls"])}
-    if got["misses"]:
-        log = {"calls": []}
-        prompt = fill(PROMPT_LOCATE, activity=activity, principles=principles,
-                      misses="\n".join(f"{i}. {m}" for i, m in enumerate(got["misses"], 1)))
-        located = ask_json(backend, log, prompt + PROMPT_LOCATE_FORMAT, "locate misses").get("located")
-        out["located"] = located if isinstance(located, list) else []
-        out["calls"] += log["calls"]
-    return out
+def start_for_them(backend, j: dict) -> Future:
+    """Ask the query in the background, from the profile and the tree as they are right now.
+    plan_round() collects the result."""
+    return _pool.submit(ask_for_them, backend, for_them_prompt(j))
 
 
-def start_miss(backend, j: dict) -> Future:
-    """Ask the query in the background, from the profile as it is right now. Needs no tree."""
-    return _pool.submit(ask_miss, backend, miss_prompt(j))
-
-
-def start_misses(backend, j: dict, asked: Future | None = None) -> Future:
-    """The query (unless `asked` is it, already running) and then its placing on the tree, in the
-    background. plan_round() collects the result."""
-    return _pool.submit(locate_misses, backend, j["activity"], principles_text(j["tree"]),
-                        asked or start_miss(backend, j))
-
-
-def miss_scores(j: dict, got: dict) -> dict[str, float]:
-    """Principle id -> 0..1: how much of what people like this miss falls under it (earlier = more important)."""
+def take_for_them(j: dict, got: dict) -> dict[str, float]:
+    """Put the query's answers on the tree: one that points at an action the tree has (by id, or by the
+    same name) is not added again; the rest become open actions. Returns principle id -> 0..1: how much
+    of what is worth this person's trying falls under it (earlier answers count more)."""
     log_calls(j, got["calls"])
-    misses = j["last_misses"] = got["misses"]
+    tree, items = j["tree"], got["items"]
     scores: dict[str, float] = {}
-    for item in got["located"]:
-        if not isinstance(item, dict):
+    names, ids = [], []
+    for i, raw in enumerate(items, 1):
+        aid, pid = raw.get("id"), raw.get("under")
+        if aid not in tree["actions"] or not parents(tree, aid):
+            if pid not in tree["principles"]:
+                continue
+            aid = new_action(tree, raw, "for them")
+            if aid is None:
+                continue
+            attach(tree, aid, pid)
+        a = tree["actions"][aid]
+        if a["state"] == "done" or aid in ids:
             continue
-        pid, i = item.get("principle"), item.get("item")
-        if pid in j["tree"]["principles"] and isinstance(i, int) and 1 <= i <= len(misses):
-            scores[pid] = scores.get(pid, 0) + (len(misses) - i + 1) / len(misses)
+        if raw.get("answers"):
+            a["answers"] = str(raw["answers"])
+        names.append(a["name"])
+        ids.append(aid)
+        pid = pid if pid in parents(tree, aid) else parents(tree, aid)[0]
+        scores[pid] = scores.get(pid, 0) + (len(items) - i + 1) / len(items)
+    j["last_for_them"], j["last_for_them_ids"] = names, ids
     top = max(scores.values(), default=0) or 1
     return {pid: s / top for pid, s in scores.items()}
 
 
-def score_principles(j: dict, misses: dict[str, float]) -> list[tuple[str, float]]:
-    lam = miss_weight(j)
+def score_principles(j: dict, for_them: dict[str, float]) -> list[tuple[str, float]]:
+    lam = for_them_weight(j)
     out = []
     for pid in j["tree"]["principles"]:
-        s = (1 - lam) * (1 - coverage(j, pid)) + lam * misses.get(pid, 0.0)
+        s = (1 - lam) * (1 - coverage(j, pid)) + lam * for_them.get(pid, 0.0)
         if pid in j["boost"]:
             s += 1.0       # a backtrack put this first until its easier actions are done
         out.append((pid, round(s, 3)))
@@ -1076,16 +1146,14 @@ def stretch_cost(j: dict, aid: str) -> float:
 
 
 def action_score(j: dict, aid: str, need: float) -> float:
-    """Shortlist score, higher first: how much its principle needs attention, plus impact, less stretch."""
+    """Shortlist score, higher first: how much its principle needs attention, less stretch."""
     a = j["tree"]["actions"][aid]
-    return (need + IMPACT_WEIGHT * (a.get("impact", 5) - 5) / 5 - STRETCH_WEIGHT * stretch_cost(j, aid)
-            - (PARTIAL_PENALTY if a["state"] == "partial" else 0))
+    return need - STRETCH_WEIGHT * stretch_cost(j, aid) - (PARTIAL_PENALTY if a["state"] == "partial" else 0)
 
 
-def shortlist(j: dict, ranked: list[tuple[str, float]], exclude=()) -> list[tuple[str, str]]:
-    """(action id, the principle it came through), within reach, best first. Every principle is considered:
-    one the person engages with least counts most, but a high-impact action can outrank a low-impact one
-    from a slightly more neglected principle."""
+def ranked_actions(j: dict, ranked: list[tuple[str, float]], exclude=()) -> list[tuple[str, str, float]]:
+    """(action id, the principle it came through, score), within reach, best first. Every principle is
+    considered: one the person engages with least, or that holds what is worth their trying, counts most."""
     best: dict[str, tuple[float, str]] = {}
     for pid, need in ranked:
         for a in j["tree"]["principles"][pid]["actions"]:
@@ -1095,7 +1163,122 @@ def shortlist(j: dict, ranked: list[tuple[str, float]], exclude=()) -> list[tupl
             if a not in best or sc > best[a][0]:   # a shared action counts through its neediest principle
                 best[a] = (sc, pid)
     order = sorted(best.items(), key=lambda x: -x[1][0])
-    return [(a, pid) for a, (_, pid) in order[:SHORTLIST]]
+    return [(a, pid, sc) for a, (sc, pid) in order]
+
+
+def shortlist(j: dict, ranked: list[tuple[str, float]], exclude=()) -> list[tuple[str, str]]:
+    """The top of ranked_actions(), before any appraisal: (action id, principle)."""
+    return [(a, pid) for a, pid, _ in ranked_actions(j, ranked, exclude)[:SHORTLIST]]
+
+
+# =============================================================================
+# STEP 5b: what each candidate would bring on in this person (GOOD / BAD / MISREAD in the settings)
+# =============================================================================
+def as_rating(x) -> int | None:
+    try:
+        return max(0, min(10, int(round(float(x)))))
+    except (TypeError, ValueError):
+        return None
+
+
+def factor_lines(factors: dict, activity: str) -> str:
+    return "\n".join(f'- "{name}": {fill(what, activity=activity)}' for name, (_, what) in factors.items())
+
+
+def appraise(backend, j: dict, cands: list[tuple[str, str]]) -> dict[str, dict]:
+    """One call: rate every candidate on every GOOD, BAD and MISREAD line, for this person. Returns
+    action id -> {"good": {...}, "bad": {...}, "misread": {...}, "note"}. A candidate the reply leaves
+    out, or leaves a bad or misread line blank for, is not in the result (and so is not suggested)."""
+    tree = j["tree"]
+    lines = []
+    for aid, pid in cands:
+        a = tree["actions"][aid]
+        lines.append(f"[{aid}] {a['name']}: {a['what']} (part of {tree['principles'][pid]['name']}; "
+                     f"needs experience {a['overall']}/10 overall, {a['principle']}/10 in that part)")
+    keys = lambda factors: "{" + ", ".join(f'"{name}": 0' for name in factors) + "}"
+    prompt = fill(PROMPT_APPRAISE, activity=j["activity"], profile=profile_text(j), candidates="\n".join(lines),
+                  good=factor_lines(GOOD, j["activity"]), bad=factor_lines(BAD, j["activity"]),
+                  misread=factor_lines(MISREAD, j["activity"]))
+    form = fill(PROMPT_APPRAISE_FORMAT, good_keys=keys(GOOD)[1:-1], bad_keys=keys(BAD)[1:-1],
+                misread_keys=keys(MISREAD)[1:-1])
+    wanted, out = {aid for aid, _ in cands}, {}
+    for x in ask_json(backend, j, prompt + form, "appraise").get("appraised") or []:
+        if not isinstance(x, dict) or x.get("id") not in wanted:
+            continue
+        rated = {}
+        for group, factors in (("good", GOOD), ("bad", BAD), ("misread", MISREAD)):
+            got = x.get(group) if isinstance(x.get(group), dict) else {}
+            rated[group] = {name: as_rating(got.get(name)) for name in factors}
+        if None in rated["bad"].values() or None in rated["misread"].values():
+            continue      # can't tell that it's safe
+        rated["good"] = {name: v or 0 for name, v in rated["good"].items()}
+        out[x["id"]] = {**rated, "note": str(x.get("note") or "")}
+    return out
+
+
+def over_limit(ap: dict) -> list[str]:
+    """The bad and misread lines this appraisal rates at or above their limits. Any one keeps the action out."""
+    return ([name for name, v in ap["bad"].items() if v >= BAD_LIMIT]
+            + [name for name, v in ap["misread"].items() if v >= MISREAD_LIMITS[name]])
+
+
+def appraisal_score(ap: dict) -> float:
+    """What the appraisal adds to (or takes off) an action's shortlist score. Good: the weighted mean of
+    the ratings. Bad and misread: the worst weighted rating, because a suggestion is as bad as the worst
+    thing it does."""
+    total = sum(w for w, _ in GOOD.values())
+    good = sum(GOOD[name][0] * v for name, v in ap["good"].items()) / total / 10
+    bad = max(BAD[name][0] * v for name, v in ap["bad"].items()) / max(w for w, _ in BAD.values()) / 10
+    misread = max(MISREAD[name][0] * v for name, v in ap["misread"].items()) / max(w for w, _ in MISREAD.values()) / 10
+    return GOOD_WEIGHT * good - BAD_WEIGHT * bad - MISREAD_WEIGHT * misread
+
+
+def appraised_shortlist(backend, j: dict, ranked: list[tuple[str, float]], exclude=(), n: int = CARDS
+                        ) -> tuple[list[tuple[str, str]], list[dict]]:
+    """Appraise the best-ranked candidates, leave out the ones over a limit, and re-rank the rest by
+    their old score plus the appraisal. If fewer than n are safe, the next CANDIDATES are appraised too
+    (up to APPRAISE_BATCHES calls). Fewer safe ones than n means fewer cards: an unsafe action is never
+    used to fill the round. Returns (the shortlist for choose(), every appraisal for the round's record)."""
+    if n <= 0:
+        return [], []
+    every, record, safe = ranked_actions(j, ranked, exclude), [], []
+    for start in range(0, min(len(every), CANDIDATES * APPRAISE_BATCHES), CANDIDATES):
+        batch = every[start:start + CANDIDATES]
+        got = appraise(backend, j, [(aid, pid) for aid, pid, _ in batch])
+        for aid, pid, base in batch:
+            entry = {"action": aid, "principle": pid, "base": round(base, 3)}
+            if aid in got:
+                entry.update(got[aid], score=round(base + appraisal_score(got[aid]), 3), left_out=over_limit(got[aid]))
+            else:
+                entry.update(score=None, left_out=["not rated"])
+            record.append(entry)
+            if not entry["left_out"]:
+                safe.append(entry)
+        if len(safe) >= n:
+            break
+    safe.sort(key=lambda e: -e["score"])
+    return [(e["action"], e["principle"]) for e in safe[:SHORTLIST]], record
+
+
+def last_appraisal(j: dict, aid: str) -> dict | None:
+    """The appraisal this action had the last time it was given (a retry isn't appraised again)."""
+    for rnd in reversed(j["rounds"]):
+        for c in rnd["cards"]:
+            if c["action"] == aid and c.get("appraisal"):
+                return c["appraisal"]
+    return None
+
+
+def care_note(ap: dict | None, activity: str) -> str:
+    """For the card's writer: the bad things this action could mildly bring on in this person (rated from
+    CARE_FROM up to the limit), so the wording steers clear of them."""
+    if not ap:
+        return ""
+    risks = [fill(BAD[name][1], activity=activity) for name, v in ap["bad"].items() if v >= CARE_FROM]
+    if not risks:
+        return ""
+    return ("\nFor this person, this action could bring on some of the following, so take particular care that the "
+            "card does not: " + "; ".join(risks) + ". Say what makes it easier or safer for them.")
 
 
 def choose(backend, j: dict, short: list[tuple[str, str]], n: int, taken=()) -> list[tuple[str, str, str, str]]:
@@ -1109,8 +1292,7 @@ def choose(backend, j: dict, short: list[tuple[str, str]], n: int, taken=()) -> 
     for aid, pid in short:
         a = tree["actions"][aid]
         lines.append(f"[{aid}] {a['name']}: {a['what']} (part of {tree['principles'][pid]['name']}; "
-                     f"needs experience {a['overall']}/10 overall, {a['principle']}/10 in that part; "
-                     f"impact {a.get('impact', 5)}/10)")
+                     f"needs experience {a['overall']}/10 overall, {a['principle']}/10 in that part)")
     also = ("" if not taken else ", and from these moments, which they are already being given:\n"
             + "\n".join(f"- {m}" for m in taken))
     prompt = fill(PROMPT_CHOOSE, activity=j["activity"], profile=profile_text(j), shortlist="\n".join(lines), n=n,
@@ -1140,10 +1322,12 @@ def last_scene(j: dict, aid: str) -> str:
     return ""
 
 
-def expand(backend, j: dict, aids: list[str], moments: dict[str, str] | None = None) -> dict[str, dict]:
+def expand(backend, j: dict, aids: list[str], moments: dict[str, str] | None = None,
+           care: dict[str, str] | None = None) -> dict[str, dict]:
     """Write each action up as a card: one call per card, all at the same time. Every call is given the
-    whole list of actions for this round, with the moment each card is set in, and writes one of them."""
-    moments = moments or {}
+    whole list of actions for this round, with the moment each card is set in, and writes one of them.
+    `care` is care_note() per action: what its card must take care not to bring on in this person."""
+    moments, care = moments or {}, care or {}
     tree = j["tree"]
     items = []
     for aid in aids:
@@ -1158,7 +1342,7 @@ def expand(backend, j: dict, aids: list[str], moments: dict[str, str] | None = N
         log, card = {"calls": []}, None
         try:
             prompt = fill(PROMPT_EXPAND, activity=j["activity"], profile=profile, items="\n".join(items),
-                          this=f"[{aid}]", others=others)
+                          this=f"[{aid}]", others=others, care=care.get(aid, ""))
             got = ask_json(backend, log, prompt + PROMPT_EXPAND_FORMAT, f"expand ({aid})")
             written = [c for c in got.get("cards") or [] if isinstance(c, dict)]
             card = next((c for c in written if c.get("id") == aid), written[0] if len(written) == 1 else None)
@@ -1179,29 +1363,32 @@ def expand(backend, j: dict, aids: list[str], moments: dict[str, str] | None = N
 
 def plan_round(backend, j: dict, retries: list[dict] | None = None, ahead: Future | None = None) -> dict:
     """Steps 4-5: score, shortlist, choose, write up. Retries (failed actions with a reply) go first.
-    `ahead` is the "usually miss" query already running in the background (start_misses), if it is."""
+    `ahead` is the "for this person" query already running in the background (start_for_them), if it is."""
     retries = [r for r in (retries or []) if available(j, r["action"])][:CARDS]
-    misses = miss_scores(j, ahead.result() if ahead is not None else locate_misses(
-        backend, j["activity"], principles_text(j["tree"]), ask_miss(backend, miss_prompt(j))))
-    ranked = score_principles(j, misses)
-    short = shortlist(j, ranked, exclude=[r["action"] for r in retries])
+    ranked = score_principles(j, take_for_them(
+        j, ahead.result() if ahead is not None else ask_for_them(backend, for_them_prompt(j))))
     n_new = max(CARDS - len(retries), MIN_CARDS - len(retries), 0)
+    short, appraised = appraised_shortlist(backend, j, ranked, exclude=[r["action"] for r in retries], n=n_new)
+    appraisals = {e["action"]: e for e in appraised}
+    for r in retries:   # a retry keeps the appraisal it was chosen with
+        appraisals[r["action"]] = last_appraisal(j, r["action"])
     moments = {r["action"]: last_scene(j, r["action"]) for r in retries}
     picked = choose(backend, j, short, n_new, taken=[m for m in moments.values() if m])
     moments.update({aid: moment for aid, _, _, moment in picked})
     aids = [r["action"] for r in retries] + [p[0] for p in picked]
-    cards = expand(backend, j, aids, moments)
+    cards = expand(backend, j, aids, moments, {aid: care_note(appraisals.get(aid), j["activity"]) for aid in aids})
     number = len(j["rounds"]) + 1
-    rnd = {"number": number, "opened": now(), "closed": None, "lambda": round(miss_weight(j), 3),
-           "misses": j.get("last_misses", []), "scores": ranked, "general": "", "summary": None, "cards": []}
+    rnd = {"number": number, "opened": now(), "closed": None, "lambda": round(for_them_weight(j), 3),
+           "for_them": j.get("last_for_them", []), "scores": ranked, "appraised": appraised, "general": "",
+           "summary": None, "cards": []}
     for r in retries:
         rnd["cards"].append({"action": r["action"], "principle": r["principle"], "why_chosen": "retry",
-                             "moment": moments[r["action"]],
+                             "moment": moments[r["action"]], "appraisal": appraisals.get(r["action"]),
                              "retry": True, "reply": r["reply"], "card": cards[r["action"]],
                              "free": "", "guided_q": [], "guided_a": [], "outcome": None, "note": ""})
     for aid, pid, why, moment in picked:
         rnd["cards"].append({"action": aid, "principle": pid, "why_chosen": why, "moment": moment,
-                             "retry": False, "reply": "",
+                             "appraisal": appraisals.get(aid), "retry": False, "reply": "",
                              "card": cards[aid], "free": "", "guided_q": [], "guided_a": [], "outcome": None,
                              "note": ""})
     for c in rnd["cards"]:
@@ -1250,7 +1437,7 @@ def card_report(c: dict, tree: dict) -> str:
 
 def close_round(backend, j: dict) -> dict:
     rnd, tree = current_round(j), j["tree"]
-    ahead = start_misses(backend, j)    # for the next round, alongside the assessment and the update
+    ahead = start_for_them(backend, j)  # for the next round, alongside the assessment and the update
     items = "\n\n".join(card_report(c, tree) for c in rnd["cards"])
     if rnd["general"]:
         items += f"\n\nIn general, apart from these, they wrote: {rnd['general']}"
@@ -1349,44 +1536,14 @@ def summary_text(j: dict, summary: dict | None) -> list[str]:
     return lines
 
 
-
 # =============================================================================
-# TEMPORARY: PILOT MODE (11/13/26 test session). Delete this section once the test is over.
+# FOR THE RESEARCHER VIEW: an appraisal in one line
 # =============================================================================
-def review_round(backend, j: dict) -> dict | None:
-    """PILOT: the tester has judged this round's cards (c["review"], rnd["review"], saved by the page).
-    Move on as if they had done every card, so they see what would come next. The model is not shown
-    what they wrote, and there is no assessment or profile update: nobody actually did the activity."""
-    rnd, tree = current_round(j), j["tree"]
-    ahead = start_misses(backend, j)
-    for c in rnd["cards"]:
-        c["outcome"] = "reviewed"
-        tree["actions"][c["action"]]["state"] = "done"
-    rnd["summary"], rnd["closed"] = {"pilot": True}, now()
-    nxt = plan_round(backend, j, ahead=ahead)
-    save(j)
-    return nxt
-
-
-def pilot_rows() -> list[dict]:
-    """PILOT: every suggestion shown in a pilot journal, with what the tester said about it. One row per card."""
-    rows = []
-    for j in export_all():
-        if j.get("mode") != "pilot" or not j.get("tree"):
-            continue
-        tree = j["tree"]
-        for rnd in j.get("rounds", []):
-            general = rnd.get("review") or {}
-            for n, c in enumerate(rnd["cards"], 1):
-                a, p, rv = tree["actions"][c["action"]], tree["principles"][c["principle"]], c.get("review") or {}
-                rows.append({
-                    "journal": j["slug"], "activity": j["activity"], "started": j["created"],
-                    "first_answer": j["answer"], "level": j["profile"]["level"],
-                    "round": rnd["number"], "card": n, "action": a["name"], "called": a.get("called", ""),
-                    "card_title": c["card"].get("title", ""), "value": tree["values"][p["value"]]["name"],
-                    "principle": p["name"], "impact": a.get("impact", ""), "overall_difficulty": a["overall"],
-                    "principle_difficulty": a["principle"], "why_chosen": c.get("why_chosen", ""),
-                    "rating": rv.get("rating", ""), "helps": rv.get("helps", ""), "instead": rv.get("instead", ""),
-                    "round_deeper": general.get("deeper", ""), "round_other": general.get("other", ""),
-                    "finished": j.get("finished", "")})
-    return rows
+def appraisal_text(ap: dict | None) -> str:
+    if not ap or "good" not in ap:
+        return "not rated"
+    part = lambda group: ", ".join(f"{name} {v}" for name, v in ap[group].items())
+    out = f"good: {part('good')} | bad: {part('bad')} | misread: {part('misread')} | score {ap.get('score')}"
+    if ap.get("left_out"):
+        out += " | LEFT OUT: " + ", ".join(ap["left_out"])
+    return out + (f" | {ap['note']}" if ap.get("note") else "")

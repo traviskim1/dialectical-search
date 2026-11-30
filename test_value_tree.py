@@ -1,4 +1,4 @@
-"""Tests for v6 (pytest -q). They use the mock backend, so no model is needed."""
+"""Tests for v7 (pytest -q). They use the mock backend, so no model is needed."""
 
 import os
 import re
@@ -40,6 +40,35 @@ def test_search_prompt_is_travis_wording():
     assert vt.SEARCH_PROMPT.startswith("Tell me about an activity you are interested in.")
 
 
+def test_the_follow_up_questions_cover_what_they_want_from_the_activity():
+    b, j = started()
+    first, second = [c["prompt"] for c in j["calls"] if c["step"] == "intake"]
+    assert "what they want from the activity" in first and "one question asks that" in first
+    assert "one question asks that" not in second, "questions are asked once"
+    assert "what they say they want from the activity" in second, "and what they answer goes into the profile"
+
+
+def test_a_little_scary_is_not_a_mark_against_an_action():
+    """Travis, 11/28/26: trying something that takes some nerve is a good way into new things. The appraisal
+    is told so, and the fear line is about fear that makes the person pull back, with its hard limit kept."""
+    b, j = started()
+    prompt = next(c["prompt"] for c in j["calls"] if c["step"] == "appraise")
+    assert "Being a little scary is not a mark against an action" in prompt
+    assert "nerves of trying something new" in prompt
+    assert vt.over_limit(appraisal(fear=vt.BAD_LIMIT)) == ["fear"] and vt.over_limit(appraisal(fear=vt.BAD_LIMIT - 1)) == []
+
+
+def test_outside_reasons_count_against_an_action_even_when_asked_for():
+    """The taxonomy wins over what the person asks for (Travis's rule; the pilot's training-log case): the
+    for-them query is told not to feed an outside reason, and the appraisal's external line counts it."""
+    b, j = started()
+    asked = next(c["prompt"] for c in j["calls"] if c["step"] == "for them")
+    rated = next(c["prompt"] for c in j["calls"] if c["step"] == "appraise")
+    assert "is itself an outside reason" in asked and "don't feed it" in asked
+    assert "even when outside reasons are what they say they want" in rated
+    assert vt.over_limit(appraisal(external=vt.BAD_LIMIT)) == ["external"]
+
+
 def test_tree_shape_and_shared_action():
     _, j = started()
     t = j["tree"]
@@ -67,11 +96,11 @@ def test_first_round_has_2_to_3_cards_within_reach():
         assert c["card"]["title"]
 
 
-def test_miss_weight_shrinks_with_closed_rounds():
+def test_for_them_weight_shrinks_with_closed_rounds():
     b, j = started()
-    w0 = vt.miss_weight(j)
+    w0 = vt.for_them_weight(j)
     give_feedback(b, j, {})
-    assert vt.miss_weight(j) < w0
+    assert vt.for_them_weight(j) < w0
 
 
 def test_partial_counts_half():
@@ -175,34 +204,85 @@ ACTIVITY_WORDS = r"\b(basketball|screen|rebound|dribbl\w*|layup|shot|court|teamm
 
 def test_prompts_know_no_activity():
     prompts = [v for k, v in vars(vt).items() if k.startswith("PROMPT_") or k.endswith("_RULE")]
+    prompts += [what for group in (vt.GOOD, vt.BAD, vt.MISREAD) for _, what in group.values()]
     for p in prompts:
         assert not re.search(ACTIVITY_WORDS, p, re.I), re.search(ACTIVITY_WORDS, p, re.I).group(0)
 
 
-def test_shortlist_prefers_high_impact_at_equal_stretch():
-    _, j = started()
+def test_there_is_no_impact_rating_anywhere():
+    """Impact was taken out on 11/25/26: no prompt asks for it, no action carries it, and a tree reply
+    that still gives one is read without it."""
+    b, j = started()
+    prompts = [v for k, v in vars(vt).items() if k.startswith("PROMPT_")] + [c["prompt"] for c in j["calls"]]
+    assert not any("impact" in p.lower() for p in prompts)
+    assert not hasattr(vt, "IMPACT_WEIGHT") and all("impact" not in a for a in j["tree"]["actions"].values())
     tree = j["tree"]
     pid = next(iter(tree["principles"]))
     base = {"called": "", "what": "", "why": "", "overall": j["profile"]["level"], "principle": 1}
-    low = vt.new_action(tree, {**base, "name": "Low impact one", "impact": 2}, "test")
-    high = vt.new_action(tree, {**base, "name": "High impact one", "impact": 9}, "test")
-    vt.attach(tree, low, pid)
-    vt.attach(tree, high, pid)
-    order = [a for a, _ in vt.shortlist(j, [(pid, 1.0)])]
-    assert order.index(high) < order.index(low)
+    one = vt.new_action(tree, {**base, "name": "Rated low by an old tree", "impact": 2}, "test")
+    two = vt.new_action(tree, {**base, "name": "Rated high by an old tree", "impact": 9}, "test")
+    assert vt.action_score(j, one, 1.0) == vt.action_score(j, two, 1.0)
 
 
-def test_high_impact_action_can_outrank_a_slightly_needier_principle():
+def test_an_action_one_step_above_the_person_ranks_before_one_further_off():
     _, j = started()
+    tree, level = j["tree"], j["profile"]["level"] + vt.AWARENESS
+    pid = next(iter(tree["principles"]))
+    base = {"called": "", "what": "", "why": "", "principle": level + 1}
+    near = vt.new_action(tree, {**base, "name": "One step above them", "overall": level + 1}, "test")
+    far = vt.new_action(tree, {**base, "name": "Well below them", "overall": 1}, "test")
+    vt.attach(tree, near, pid)
+    vt.attach(tree, far, pid)
+    order = [a for a, _ in vt.shortlist(j, [(pid, 1.0)])]
+    assert order.index(near) < order.index(far)
+
+
+def test_what_is_worth_this_persons_trying_goes_on_the_tree():
+    b, j = started()
     tree = j["tree"]
-    p1, p2 = list(tree["principles"])[:2]
-    base = {"called": "", "what": "", "why": "", "overall": j["profile"]["level"], "principle": 1}
-    low = vt.new_action(tree, {**base, "name": "Low impact, neediest principle", "impact": 3}, "test")
-    high = vt.new_action(tree, {**base, "name": "High impact, next principle", "impact": 9}, "test")
-    vt.attach(tree, low, p1)
-    vt.attach(tree, high, p2)
-    order = [a for a, _ in vt.shortlist(j, [(p1, 0.8), (p2, 0.7)])]
-    assert order.index(high) < order.index(low)
+    new = [aid for aid, a in tree["actions"].items() if a["source"] == "for them"]
+    assert len(new) == 1, "the answer that points at an action the tree already has is not added a second time"
+    assert tree["actions"]["a8"]["answers"] and tree["actions"]["a8"]["source"] == "tree"
+    a = tree["actions"][new[0]]
+    assert vt.parents(tree, new[0]) == ["p5"] and a["answers"] and a["state"] == "open"
+    assert vt.current_round(j)["for_them"] == ["Action 2.1.2", "A thing worth their trying"]
+    assert new[0] in [e["action"] for e in vt.current_round(j)["appraised"]], "and it is appraised like any other"
+    give_feedback(b, j, {})
+    assert len([x for x in tree["actions"].values() if x["source"] == "for them"]) == 1, "nor on the next round"
+
+
+def test_the_for_them_query_is_about_this_person_and_no_one_else():
+    b, j = started()
+    first = next(c for c in j["calls"] if c["step"] == "for them")["prompt"]
+    assert "not about people at their level in general" in first
+    assert vt.profile_text({**j, "profile": {**j["profile"], "knowledge": j["profile"]["knowledge"][:1]}}).splitlines()[0] in first
+    assert all(p["name"] in first for p in j["tree"]["principles"].values())
+    assert "Action 1.1.1" in first, "it sees the map, so it can point at an action there instead of writing it again"
+    assert "don't give them again" not in first, "nothing has been given yet"
+    give_feedback(b, j, {})
+    again = [c for c in j["calls"] if c["step"] == "for them"][-1]["prompt"]
+    given = j["tree"]["actions"][j["rounds"][0]["cards"][0]["action"]]["name"]
+    assert "don't give them again" in again and given in again
+
+
+def test_the_update_adds_only_what_they_already_do():
+    b, j = started()
+    import json
+    import mock_backend
+    before = set(j["tree"]["actions"])
+    real = mock_backend.REPLIES["update"]
+    mock_backend.REPLIES["update"] = lambda p: json.dumps({
+        "done": [], "partial": [], "knowledge": [], "level": None, "principle_levels": {}, "misc": [],
+        "new_actions": [{"name": "A thing they could try", "what": "", "why": "", "principles": ["p1"], "state": "open",
+                         "overall": 2, "principle": 2},
+                        {"name": "A thing they do", "what": "", "why": "", "principles": ["p1"], "state": "done",
+                         "overall": 2, "principle": 2}]})
+    try:
+        vt.update(b, j, "anything", "test")
+    finally:
+        mock_backend.REPLIES["update"] = real
+    added = [j["tree"]["actions"][a]["name"] for a in set(j["tree"]["actions"]) - before]
+    assert added == ["A thing they do"], "what they could try next comes from the for-them query, not from here"
 
 
 def test_tree_is_built_while_the_questions_are_answered():
@@ -230,21 +310,16 @@ def plain_run(prefetch):
             sorted((c["step"], c["prompt"], c["raw"]) for c in j["calls"]))
 
 
-def test_miss_query_never_sees_the_tree_and_each_card_is_its_own_call():
+def test_the_for_them_query_is_one_call_a_round_and_each_card_is_its_own_call():
     b, j = started()
     cards = vt.current_round(j)["cards"]
-    assert b.calls["miss"] == 1 and b.calls["locate misses"] == 1
+    assert b.calls["for them"] == 1 and "miss" not in b.calls and "locate misses" not in b.calls
     assert b.calls["expand"] == len(cards)
     steps = [c["step"] for c in j["calls"]]
     assert sorted(s for s in steps if s.startswith("expand")) == sorted(f"expand ({c['action']})" for c in cards)
-    miss = next(c for c in j["calls"] if c["step"] == "miss")
-    locate = next(c for c in j["calls"] if c["step"] == "locate misses")
-    names = [p["name"] for p in j["tree"]["principles"].values()]
-    assert not any(n in miss["prompt"] for n in names), "the question is asked without the tree in view"
-    assert all(n in locate["prompt"] for n in names)
-    assert vt.current_round(j)["misses"] and all(c["card"]["id"] == c["action"] for c in cards)
+    assert vt.current_round(j)["for_them"] and all(c["card"]["id"] == c["action"] for c in cards)
     give_feedback(b, j, {})
-    assert b.calls["miss"] == 2 and b.calls["expand"] == len(cards) + len(vt.current_round(j)["cards"])
+    assert b.calls["for them"] == 2 and b.calls["expand"] == len(cards) + len(vt.current_round(j)["cards"])
 
 
 def test_every_card_call_is_given_every_cards_moment():
@@ -265,7 +340,7 @@ def test_every_card_call_is_given_every_cards_moment():
     assert all("Moment: Imagine you're there." in c["prompt"] for c in new_cards)
 
 
-def test_miss_query_reads_the_profile_from_before_the_update():
+def test_the_for_them_query_reads_the_profile_from_before_the_update():
     b, j = started()
     j["profile"]["knowledge"].append("a line known before this round closed")
     real_update = vt.update
@@ -279,9 +354,9 @@ def test_miss_query_reads_the_profile_from_before_the_update():
         give_feedback(b, j, {})
     finally:
         vt.update = real_update
-    miss = [c for c in j["calls"] if c["step"] == "miss"][-1]
-    assert "a line known before this round closed" in miss["prompt"]
-    assert "a line the update added" not in miss["prompt"]
+    asked = [c for c in j["calls"] if c["step"] == "for them"][-1]
+    assert "a line known before this round closed" in asked["prompt"]
+    assert "a line the update added" not in asked["prompt"]
 
 
 def test_a_card_that_fails_keeps_the_trees_write_up():
@@ -293,36 +368,143 @@ def test_a_card_that_fails_keeps_the_trees_write_up():
         assert c["card"]["id"] == c["action"] and c["card"]["title"] == j["tree"]["actions"][c["action"]]["name"]
 
 
-# ---- TEMPORARY: PILOT MODE (11/13/26 test session). Delete with the pilot code. ----
-def test_pilot_review_moves_on_without_showing_the_model_what_was_written():
-    b, j = started()
-    assert j["mode"] == vt.MODE == "pilot"
-    first = vt.current_round(j)
-    for c in first["cards"]:
-        c["review"] = {"rating": 2, "helps": "REVIEW-TEXT too obvious", "instead": "REVIEW-TEXT something else"}
-    first["review"] = {"deeper": "REVIEW-TEXT a deeper thing", "other": ""}
-    before = len(j["calls"])
-    nxt = vt.review_round(b, j)
-    assert first["closed"] and all(j["tree"]["actions"][c["action"]]["state"] == "done" for c in first["cards"])
-    assert nxt["number"] == 2 and nxt["cards"]
-    assert not {c["action"] for c in nxt["cards"]} & {c["action"] for c in first["cards"]}
-    new_calls = j["calls"][before:]
-    assert not any(c["step"].startswith(("assess", "update", "guided")) for c in new_calls)
-    assert not any("REVIEW-TEXT" in c["prompt"] for c in new_calls), "reviews are for the researcher only"
-    back = vt.load(j["slug"])
-    assert back["rounds"][0]["cards"][0]["review"]["rating"] == 2
-    rows = [r for r in vt.pilot_rows() if r["journal"] == j["slug"]]
-    assert len(rows) == len(first["cards"]) + len(nxt["cards"])
-    assert rows[0]["rating"] == 2 and rows[0]["round_deeper"] == "REVIEW-TEXT a deeper thing" and rows[-1]["rating"] == ""
-
-
-def test_pilot_rounds_end_cleanly_when_nothing_is_left():
+def test_rounds_end_cleanly_when_nothing_is_left():
     b, j = started()
     for _ in range(30):
         if not vt.current_round(j)["cards"]:
             break
-        vt.review_round(b, j)
+        give_feedback(b, j, {})
     assert vt.current_round(j)["cards"] == [], "an empty round, not an error, once nothing is within reach"
+
+
+# ---- what a suggestion brings on in the person (GOOD / BAD / MISREAD) ----
+def appraisal(good=5, bad=1, misread=1, **one):
+    """An appraisal entry with every line at the given rating, except the lines named in `one`."""
+    out = {"good": {k: good for k in vt.GOOD}, "bad": {k: bad for k in vt.BAD},
+           "misread": {k: misread for k in vt.MISREAD}, "note": "test"}
+    for name, v in one.items():
+        next(g for g in out.values() if isinstance(g, dict) and name in g)[name] = v
+    return out
+
+
+def appraise_with(monkeypatch, rate):
+    """Make the mock's appraise step rate each candidate id with rate(id) -> appraisal entry (or None to skip it)."""
+    import json
+    import mock_backend
+
+    def reply(prompt):
+        ids = mock_backend._ids(prompt.split("These are things they could be given to try", 1)[-1])
+        return json.dumps({"appraised": [{"id": i, **rate(i)} for i in ids if rate(i) is not None]})
+    monkeypatch.setitem(mock_backend.REPLIES, "appraise", reply)
+
+
+def test_every_card_is_appraised_and_the_ratings_are_kept():
+    b, j = started()
+    rnd = vt.current_round(j)
+    assert b.calls["appraise"] == 1
+    assert rnd["appraised"] and all(set(e["good"]) == set(vt.GOOD) for e in rnd["appraised"])
+    for c in rnd["cards"]:
+        assert c["appraisal"]["action"] == c["action"] and c["appraisal"]["left_out"] == []
+    assert vt.load(j["slug"])["rounds"][0]["cards"][0]["appraisal"]["bad"]["fear"] == 1
+
+
+@pytest.mark.parametrize("line", list(vt.BAD) + list(vt.MISREAD))
+def test_an_action_over_a_limit_is_never_suggested(monkeypatch, line):
+    b, j = started()
+    first = {c["action"] for c in vt.current_round(j)["cards"]}
+    limit = vt.BAD_LIMIT if line in vt.BAD else vt.MISREAD_LIMITS[line]
+    appraise_with(monkeypatch, lambda i: appraisal(good=10, **({line: limit} if i in first else {})))
+    j2 = vt.start(b, "I'm getting into it. I already do the obvious thing.")
+    vt.answer_questions(b, j2, ["About a month, twice a week."])
+    rnd = vt.current_round(j2)
+    assert rnd["cards"] and not {c["action"] for c in rnd["cards"]} & first
+    assert all(e["left_out"] == [line] for e in rnd["appraised"] if e["action"] in first)
+
+
+@pytest.mark.parametrize("line", list(vt.BAD) + list(vt.MISREAD))
+def test_every_limit_can_be_reached(line):
+    """The rule that tuning must not remove: a suggestion likely to bring on pressure, fear, a sense of being
+    forced, outside motivation or incompetence is never given. A limit above the top of the 0-10 scale would
+    switch that off without any test noticing, so the strongest rating on any one line must be over its limit.
+    (The number itself is not pinned here: where the limit sits is a setting to tune, that it exists is not.)"""
+    assert vt.over_limit(appraisal(good=10, **{line: 10})) == [line]
+
+
+def test_one_point_under_the_limit_is_allowed_but_ranked_lower(monkeypatch):
+    b, j = started()
+    cands = vt.ranked_actions(j, vt.current_round(j)["scores"])
+    top = cands[0][0]
+    appraise_with(monkeypatch, lambda i: appraisal(fear=vt.BAD_LIMIT - 1) if i == top else appraisal())
+    short, record = vt.appraised_shortlist(b, j, vt.current_round(j)["scores"])
+    entry = next(e for e in record if e["action"] == top)
+    safe = sorted((e for e in record if not e["left_out"]), key=lambda e: -e["score"])
+    assert entry["left_out"] == [] and entry in safe and safe[0] is not entry, "allowed, but no longer first"
+    assert entry["score"] < entry["base"] and "fear" in vt.care_note(entry, "the activity")
+    assert vt.care_note(next(e for e in record if e["action"] != top), "the activity") == ""
+
+
+def test_good_ratings_move_an_action_up(monkeypatch):
+    b, j = started()
+    ranked = vt.current_round(j)["scores"]
+    last = vt.ranked_actions(j, ranked)[vt.CANDIDATES - 1][0]
+    appraise_with(monkeypatch, lambda i: appraisal(good=10 if i == last else 2))
+    short, _ = vt.appraised_shortlist(b, j, ranked)
+    assert short[0][0] == last
+
+
+def test_bad_counts_for_more_than_good():
+    worst = appraisal(good=10, fear=vt.BAD_LIMIT - 1)
+    plain = appraisal(good=5)
+    assert vt.appraisal_score(worst) < vt.appraisal_score(plain)
+    assert vt.appraisal_score(appraisal(against=5)) < vt.appraisal_score(appraisal(known=5)), "'against' counts double"
+
+
+def test_too_few_safe_actions_means_a_second_look_then_fewer_cards(monkeypatch):
+    b, j = started()
+    ranked = vt.current_round(j)["scores"]
+    every = [a for a, _, _ in vt.ranked_actions(j, ranked)]
+    assert len(every) > vt.CANDIDATES
+    appraise_with(monkeypatch, lambda i: appraisal(pressure=9) if i in every[:vt.CANDIDATES] else appraisal())
+    before = b.calls["appraise"]
+    short, record = vt.appraised_shortlist(b, j, ranked)
+    assert b.calls["appraise"] == before + 2 and short and not {a for a, _ in short} & set(every[:vt.CANDIDATES])
+    # nothing safe anywhere: the round has no new cards, and no unsafe action fills it
+    appraise_with(monkeypatch, lambda i: appraisal(incompetence=8))
+    short, record = vt.appraised_shortlist(b, j, ranked)
+    assert short == [] and all(e["left_out"] for e in record)
+    give_feedback(b, j, {})
+    assert vt.current_round(j)["cards"] == []
+
+
+def test_an_action_the_appraisal_skips_is_left_out(monkeypatch):
+    b, j = started()
+    ranked = vt.current_round(j)["scores"]
+    top = vt.ranked_actions(j, ranked)[0][0]
+    appraise_with(monkeypatch, lambda i: None if i == top else appraisal())
+    short, record = vt.appraised_shortlist(b, j, ranked)
+    assert top not in [a for a, _ in short]
+    assert next(e for e in record if e["action"] == top)["left_out"] == ["not rated"]
+
+
+def test_a_retried_action_keeps_its_appraisal_and_its_card_is_told_what_to_avoid(monkeypatch):
+    appraise_with(monkeypatch, lambda i: appraisal(fear=4))
+    b, j = started()
+    first = vt.current_round(j)
+    aid = first["cards"][0]["action"]
+    give_feedback(b, j, {aid: "I was scared to do it."})
+    nxt = vt.current_round(j)
+    retry = next(c for c in nxt["cards"] if c["action"] == aid)
+    assert retry["retry"] and retry["appraisal"]["bad"]["fear"] == 4
+    written = [c["prompt"] for c in j["calls"] if c["step"] == f"expand ({aid})"]
+    assert len(written) == 2 and all("take particular care that the card does not" in p for p in written)
+
+
+def test_the_appraisal_prompt_lists_every_line_and_the_profile():
+    b, j = started()
+    prompt = next(c["prompt"] for c in j["calls"] if c["step"] == "appraise")
+    for name in list(vt.GOOD) + list(vt.BAD) + list(vt.MISREAD):
+        assert f'"{name}"' in prompt
+    assert "{" + "activity}" not in prompt and vt.profile_text(j).splitlines()[0][:20] in prompt
 
 
 def test_api_backend_waits_and_tries_again_when_the_service_is_busy(monkeypatch):

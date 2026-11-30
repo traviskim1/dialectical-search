@@ -1,0 +1,23 @@
+{
+ "_note": "The appraisal's wording as it was before the 2026-11-25 test (prompt and the 13 lines). No participant text. Used by the evals to replay 'before'.",
+ "PROMPT_APPRAISE": "Someone is getting into {activity}. What we know about them:\n{profile}\n\nThese are things they could be given to try the next time they do {activity}:\n{candidates}\n\nFor each one, judge what being given it, and then trying it, would most likely bring on in this particular person. Go by everything above: what they already know and do, how experienced they are, and above all what they have said they want, don't want, worry about or avoid. Rate every line below from 0 to 10 (0 = not at all; 5 = fairly likely, or to a moderate degree; 10 = almost certainly and strongly). Use the whole range, and rate this person, not people in general: the same action can open things up for one person and frighten or bore another.\n\nGOOD: how much it would lead to each of these.\n{good}\n\nBAD: how much it would lead to each of these.\n{bad}\n\nMISREAD: how much it gets this person wrong.\n{misread}\n\nDon't be generous with GOOD or lenient with BAD and MISREAD. An action that is merely correct and useful, and that changes nothing in how they see {activity}, rates low on the good lines. If they have said something makes them uneasy, anything that puts them in that position rates high on the bad lines, however useful it is.",
+ "GOOD": {
+  "enjoyment": "they enjoy {activity} more",
+  "competence": "they feel more competent in {activity}",
+  "meaning": "it feels meaningful to them and like their own choice, not something forced: it speaks to what they care about in {activity}",
+  "relation": "they feel a stronger relation to {activity}, or to other people through it; or they come to care about the individual parts of {activity} as things they work with and respect, rather than things to get through or discard",
+  "exploration": "they become more inclined to try new things within {activity}"
+ },
+ "BAD": {
+  "pressure": "high tension or pressure while they do {activity}: something to keep up, get right or not slip on",
+  "fear": "fear: of getting hurt, of being exposed or judged, of standing out, of failing in front of others",
+  "forced": "a feeling that {activity} is being forced on them: a rule to obey or a duty, in place of something they find their own way into",
+  "external": "the idea that they do {activity} for outside reasons (how they look to others, a number or target to hit, what they ought to do) rather than for what is in {activity} itself",
+  "incompetence": "feeling incompetent: shown up as lacking, behind others, or bad at {activity}"
+ },
+ "MISREAD": {
+  "known": "it tells them something they already do, or would find obvious given what they know and how long they have done {activity}",
+  "beyond": "it needs skill or knowledge they don't have yet, so they could not do it as described",
+  "against": "it goes directly against something they said they want from {activity}, don't want, worry about or are avoiding, or ignores the one thing they asked for help with"
+ }
+}

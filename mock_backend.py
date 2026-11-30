@@ -31,8 +31,7 @@ def _tree(prompt: str) -> str:
                 ids.append(f"a{n}")
                 actions.append({"id": f"a{n}", "name": f"Action {v}.{p}.{k}", "called": f"move {n}" if k == 1 else "",
                                 "what": f"A concrete thing to do ({v}.{p}.{k}).", "why": "It helps.",
-                                "overall": min(10, k + v - 1), "principle": min(10, k + p - 1),
-                                "impact": 3 + 2 * ((n + k) % 3)})
+                                "overall": min(10, k + v - 1), "principle": min(10, k + p - 1)})
             if v == 2 and p == 1:
                 ids.append("a1")   # one shared action, under two values
             principles.append({"name": f"Principle {v}.{p}", "what": "A part of the value.", "actions": ids})
@@ -77,8 +76,17 @@ REPLIES = {
         "questions": [] if "already answered" in p else ["How long have you been doing it, and how often?"]}),
     "tree": _tree,
     "update": _update,
-    "miss": lambda p: json.dumps({"misses": ["the part away from the obvious thing", "the second part"]}),
-    "locate misses": lambda p: json.dumps({"located": [{"item": 1, "principle": "p3"}, {"item": 2, "principle": "p5"}]}),
+    # what is worth this person's trying: one thing the tree already has (by name) and one it doesn't
+    "for them": lambda p: json.dumps({"for_them": [
+        {"id": "a8", "answers": "the part away from the obvious thing"},
+        {"name": "A thing worth their trying", "called": "", "what": "Something the tree did not have.",
+         "why": "It answers what they said.", "under": "p5", "overall": 2, "principle": 2, "answers": "the other parts"}]}),
+    # every candidate: mildly good, nothing bad. Tests swap this entry to drive the limits.
+    "appraise": lambda p: json.dumps({"appraised": [
+        {"id": i, "good": {k: 5 for k in ("enjoyment", "competence", "meaning", "relation", "exploration")},
+         "bad": {k: 1 for k in ("pressure", "fear", "forced", "external", "incompetence")},
+         "misread": {k: 1 for k in ("known", "beyond", "against")}, "note": "mock"}
+        for i in _ids(p.split("These are things they could be given to try", 1)[-1])]}),
     "choose": lambda p: json.dumps({"chosen": [{"id": i, "why": "mock", "moment": f"the moment for {i}"} for i in _ids(p)]}),
     "expand": lambda p: json.dumps({"cards": [{"id": i, "title": f"Do {i}", "called": "", "scene": ["Imagine you're there."],
                                               "normally": "Normally, you might wait.", "steps": ["1. Do it."], "key": "Do it.",

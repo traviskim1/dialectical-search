@@ -1,0 +1,14 @@
+{
+ "BAD_LIMIT": 6,
+ "MISREAD_LIMITS": {"known": 8, "beyond": 8, "against": 6},
+ "GOOD_WEIGHT": 1.0,
+ "BAD_WEIGHT": 1.5,
+ "MISREAD_WEIGHT": 1.0,
+ "CARE_FROM": 3,
+ "CANDIDATES": 12,
+ "WEIGHTS": {
+  "GOOD": {"enjoyment": 1.0, "competence": 1.0, "meaning": 1.0, "relation": 1.0, "exploration": 1.0},
+  "BAD": {"pressure": 1.0, "fear": 1.0, "forced": 1.0, "external": 1.0, "incompetence": 1.0},
+  "MISREAD": {"known": 1.0, "beyond": 1.0, "against": 2.0}
+ }
+}

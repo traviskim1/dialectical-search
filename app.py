@@ -1,5 +1,5 @@
 """
-Dialectical Search v6: the website. Run:  streamlit run app.py   (http://localhost:8501)
+Dialectical Search v7: the website. Run:  streamlit run app.py   (http://localhost:8501)
 
 Everything the app decides lives in value_tree.py; this file only draws it. The page re-runs top to
 bottom on every click; the journal lives on disk (journals/<slug>/journal.json) and is reloaded each time,
@@ -17,18 +17,10 @@ Privacy: participants see no sidebar and can only reach their own journal, throu
 the researcher view of the hidden tree and profile) appears only on ?researcher=1 after entering
 RESEARCHER_PASSWORD (env var or Streamlit secret). With no password set, it can't be unlocked.
 Participants use the backend in DTR_BACKEND (default: api).
-
-TEMPORARY: PILOT MODE (for a one-off test session on 11/13/26; see the note at the top of value_tree.py).
-A journal started in pilot mode (j["mode"] == "pilot") shows a review form under the cards in place of
-steps 4 above: testers judge each suggestion and say what they'd have wanted instead, then get the next
-round as if they had done every card. The real flow below is unchanged and is what a "study" journal
-gets. Everything pilot-only is marked PILOT.
 """
 
-import csv
 import hmac
 import importlib
-import io
 import json
 import os
 import re
@@ -91,7 +83,6 @@ for _name in ("ANTHROPIC_API_KEY", "DATABASE_URL", "API_MODEL", "API_EFFORT"):
         os.environ[_name] = setting(_name)
 
 RESEARCHER_PASSWORD = setting("RESEARCHER_PASSWORD")
-vt.MODE = setting("DTR_MODE", vt.MODE)   # PILOT: "pilot" (the temporary default) or "study" (the real flow)
 PUBLIC_BACKEND = setting("DTR_BACKEND", "api")
 DEFAULT_MODELS = {"api": os.getenv("API_MODEL", "claude-sonnet-5-5"), "local": os.getenv("LOCAL_MODEL", "qwen3.5:9b"),
                   "claude": os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5"), "mock": "mock"}
@@ -194,12 +185,17 @@ if researcher:
                 st.markdown("**Profile**\n\n" + vt.profile_text(j_side).replace("\n", "\n\n"))
                 if j_side.get("rounds"):
                     r = j_side["rounds"][-1]
-                    st.markdown(f"**Round {r['number']}**: weight on the 'usually missed' query = {r['lambda']}")
-                    st.markdown("Usually missed: " + "; ".join(r["misses"]))
+                    st.markdown(f"**Round {r['number']}**: weight on the 'for this person' query = {r['lambda']}")
+                    st.markdown("Worth this person's trying (added to the tree): " + "; ".join(r.get("for_them", [])))
                     st.markdown("Top principles: " + ", ".join(
                         f"{j_side['tree']['principles'][p]['name']} ({s})" for p, s in r["scores"][:4]))
                     for c in r["cards"]:
                         st.markdown(f"- {c['action']}: {c['why_chosen']}")
+                    if r.get("appraised"):   # what each candidate was judged to bring on in this person
+                        names = j_side["tree"]["actions"]
+                        st.markdown("**Appraisals** (0-10 per line; LEFT OUT = over a limit, never suggested)")
+                        st.code("\n".join(f"{e['action']} {names[e['action']]['name']}\n    {vt.appraisal_text(e)}"
+                                          for e in r["appraised"]), language=None)
                 if j_side.get("tree_problems"):
                     st.caption("Tree problems: " + "; ".join(j_side["tree_problems"]))
         st.subheader("Export")
@@ -209,18 +205,6 @@ if researcher:
             st.download_button("Download all journals (JSON)", st.session_state.export,
                                file_name=f"dtr-journals-{vt.now()[:10]}.json", mime="application/json")
             st.caption("Everything: answers, cards, feedback, profiles, trees, and every prompt and model reply.")
-        if st.button("Prepare tester feedback"):   # PILOT
-            rows, out = vt.pilot_rows(), io.StringIO()
-            if rows:
-                w = csv.DictWriter(out, fieldnames=list(rows[0]))
-                w.writeheader()
-                w.writerows(rows)
-            st.session_state.pilot_csv = out.getvalue()
-        if st.session_state.get("pilot_csv") is not None:
-            st.download_button("Download tester feedback (CSV)", st.session_state.pilot_csv,
-                               file_name=f"dtr-tester-feedback-{vt.now()[:10]}.csv", mime="text/csv")
-            st.caption("One row per suggestion shown to a tester: what it was, where it sits in the tree, "
-                       "their rating and what they wrote.")
         st.caption("Storage: " + ("database" if vt.database_url() else f"files in {vt.journals_dir()}/"))
 
         if st.button("Lock"):
@@ -237,8 +221,6 @@ if setup_problem():
 slug = st.session_state.get("slug")
 
 if not slug:
-    if vt.MODE == "pilot":   # PILOT
-        st.info(vt.PILOT_INTRO)
     answer = st.text_area(vt.SEARCH_PROMPT, height=160)
     if st.button("Search", type="primary") and answer.strip():
         started = {}
@@ -250,7 +232,6 @@ if not slug:
     st.stop()
 
 j = vt.load(slug)
-pilot = j.get("mode") == "pilot"   # PILOT: this journal was started in the temporary test mode
 st.caption(j["activity"])
 if not researcher and j.get("key"):
     st.caption("Bookmark this page to come back to your journal later. Keep the link private: "
@@ -300,7 +281,7 @@ def show_card(c: dict) -> None:
 
 rnd = vt.current_round(j)
 prev = j["rounds"][-2] if len(j["rounds"]) > 1 else None
-if prev and prev.get("summary") and not pilot:
+if prev and prev.get("summary"):
     lines = vt.summary_text(j, prev["summary"])
     if lines:
         st.success("Since last time: " + " ".join(lines))
@@ -317,79 +298,23 @@ def show_past_rounds() -> None:
             for r in reversed(past):
                 st.markdown(f"**Round {r['number']}**")
                 for c in r["cards"]:
-                    if pilot:   # PILOT: what they said about the suggestion
-                        rv = c.get("review") or {}
-                        said = "; ".join(x for x in (f"{rv['rating']}/5" if rv.get("rating") else "",
-                                                     rv.get("helps", ""), rv.get("instead", "")) if x)
-                        st.markdown(f"- *{card_title(c)}*: {said or '(nothing written)'}")
-                    else:
-                        st.markdown(f"- *{card_title(c)}*: {c['free'] or '(nothing written)'}")
+                    st.markdown(f"- *{card_title(c)}*: {c['free'] or '(nothing written)'}")
                 if r["general"]:
                     st.markdown(f"- *Anything else:* {r['general']}")
 
 
-if not rnd["cards"]:   # nothing left within reach (in the pilot, every card counts as done)
+if not rnd["cards"]:   # nothing left that is within reach and safe to suggest
     st.info("There are no more suggestions that fit right now. Thank you for going through these.")
     show_past_rounds()
     st.stop()
 
-if pilot and j.get("finished"):   # PILOT
-    st.success("Thank you. Your feedback is saved, and you can close this page.")
-    if st.button("Keep going: show me these suggestions again"):
-        j.pop("finished")
-        vt.save(j)
-        st.rerun()
-    show_past_rounds()
-    st.stop()
-
-st.subheader(f"Round {rnd['number']}: " + ("suggestions" if pilot else "try these the next time you do it"))
-if pilot and rnd["number"] > 1:   # PILOT: say that the app moved on as if they had done the last round
-    st.info(vt.PILOT_MOVED_ON)
+st.subheader(f"Round {rnd['number']}: try these the next time you do it")
 for c in rnd["cards"]:
     show_card(c)
 
 st.divider()
 
-if pilot:
-    # ---- PILOT (temporary): judge the suggestions instead of trying them ---------------------
-    activity = j["activity"]
-    st.subheader("What do you think of these suggestions?")
-    st.caption("You don't need to try them. Read them as someone fairly new to this activity would, and say "
-               "how good they are as suggestions. Short answers are fine, and you can skip any question.")
-    with st.form(f"review-{rnd['number']}", border=False):
-        answers = {}
-        for c in rnd["cards"]:
-            rv, key = c.get("review") or {}, f"{rnd['number']}-{c['action']}"
-            st.markdown(f"#### {card_title(c)}")
-            rating = st.radio(vt.fill(vt.PILOT_RATING, activity=activity), [1, 2, 3, 4, 5], horizontal=True,
-                              index=rv["rating"] - 1 if rv.get("rating") else None, key=f"rate-{key}")
-            st.caption(vt.PILOT_SCALE)
-            helps = st.text_area(vt.fill(vt.PILOT_HELPS, activity=activity), value=rv.get("helps", ""), height=90,
-                                 key=f"helps-{key}")
-            instead = st.text_area(vt.PILOT_INSTEAD, value=rv.get("instead", ""), height=90, key=f"instead-{key}")
-            answers[c["action"]] = {"rating": rating, "helps": helps.strip(), "instead": instead.strip()}
-        st.markdown("#### Overall")
-        general = rnd.get("review") or {}
-        deeper = st.text_area(vt.fill(vt.PILOT_DEEPER, activity=activity), value=general.get("deeper", ""),
-                              height=110, key=f"deeper-{rnd['number']}")
-        other = st.text_area(vt.PILOT_OTHER, value=general.get("other", ""), height=90, key=f"other-{rnd['number']}")
-        st.caption(vt.PILOT_NEXT)
-        col1, col2 = st.columns(2)
-        finish = col1.form_submit_button("Save and finish")
-        more = col2.form_submit_button("Save and see the next suggestions", type="primary")
-    if finish or more:
-        for c in rnd["cards"]:
-            c["review"] = {**answers[c["action"]], "time": vt.now()}
-        rnd["review"] = {"deeper": deeper.strip(), "other": other.strip(), "time": vt.now()}
-        if finish:
-            j["finished"] = vt.now()
-        vt.save(j)   # what they wrote is stored before the model is asked for anything
-        if finish or model_step("Picking the next suggestions", vt.review_round, backend(), j):
-            st.rerun()
-    show_past_rounds()
-    st.stop()
-
-# ---- 4. the real flow: feedback after doing the activity ---------------------------------------
+# ---- 4. feedback after doing the activity ---------------------------------------
 stage = "guided" if rnd["cards"][0]["guided_q"] else "free"
 
 if stage == "free":
