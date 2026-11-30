@@ -5,7 +5,7 @@ v7 is v6 with three changes.
 1. Before the 2-3 actions are chosen, each candidate is rated on what it would bring on in this particular person (Travis's taxonomy of good and bad suggestions, 11/24/26; see the next section).
 2. The question "what do people at this level usually miss?" is gone. In its place the model is asked what is worth this one person's trying next, going only by what they told us, and its answers go on the tree as candidates (11/25/26; "For this person" below).
 3. Impact is gone: no rating, no weight, no wording about it (11/25/26).
- v6's temporary pilot mode is not in v7. v6 is untouched in `../v6-dialectical-search/` (it is the version the 11/13 pilot ran on, and the git repo the online app deploys from). v7 is not a git repo yet.
+ v6's temporary pilot mode is not in v7. v6 is untouched in `../v6-dialectical-search/` (it is the version the 11/13 pilot ran on). Since 2026-11-29 v7 is what the online app runs. This folder is a git repo with two remotes: `origin` (NUDelta/dialectical-search, the lab's record) and `website` (traviskim1/dialectical-search, which Streamlit Cloud deploys from). **Deploy to both, always, with `./deploy.sh`** (Travis, 2026-11-29); never push to only one.
 
 Everything else is v6's: the 10/28 overhaul in `SPEC_v6.md` (Travis's own write-up, kept verbatim, with a dated list of later changes at the end; read it first). Where the rest of this file says "v6", it is describing what v7 inherited. v6 was a fresh, much smaller backend than v5. It doesn't extend v5's code,
 because the spec replaces v5's model: the flat 8-12-value polygon becomes a tree, and the per-value moment
